@@ -1,15 +1,16 @@
-# llm-gate
+# llama-gate-proxy
 
 Queue admission proxy for a local LLM inference engine. It sits in
 front of one engine at a time (ninfer, or basalt from the Adamant
 fork) and answers on a fixed port, so clients never change their
 endpoint when the engine changes.
 
-The policy is small: a request goes upstream as soon as the GPU can
+The policy is small. A request goes upstream as soon as the GPU can
 take it. The proxy parks a request only when the model is suspended
-and VRAM is at or above the threshold, waiting in a FIFO queue until
-room appears or the hold timeout expires. It never wakes the model
-itself, because the engine wakes on any generation request.
+and VRAM is at or above the threshold. A parked request waits in a
+FIFO queue until room appears or the hold timeout expires. The
+proxy never wakes the model itself, because the engine wakes on any
+generation request.
 
 ## Why this exists
 
@@ -26,9 +27,25 @@ keeps the shared box predictable:
   nothing can lower.
 - Every parking, admission, refusal, and state change is logged.
 
-The companion ComfyUI side lives in
-[comfyui-vram_purge-plugin](https://github.com/yusrmuttaqien/comfyui-vram_purge-plugin):
-ComfyUI frees VRAM, the gate notices, parked requests go.
+## Works both ways with ComfyUI-VRAM-Purge
+
+This proxy and [comfyui-vram_purge-plugin](https://github.com/yusrmuttaqien/comfyui-vram_purge-plugin)
+cover the two directions of one shared GPU, so neither half can
+stall the other.
+
+The plugin frees, this proxy admits. When ComfyUI is done, its Purge
+VRAM button, its deep purge, or its LLM Unload node returns GPU
+memory. This proxy watches the nvidia-smi reading, and parked
+generation requests go upstream the moment the reading drops below
+the threshold.
+
+This proxy unblocks, the plugin acts. The LLM Unload node first asks
+the engine which models are loaded, and that call passes through
+this proxy. Routes that free memory are exempt from the parking
+rule, so the question reaches the engine even while generation
+traffic waits. Without that exemption the pair would deadlock: the
+unload never answers, so the memory is never freed, so the reading
+this gate waits for never drops.
 
 ## Quick start
 
@@ -41,10 +58,10 @@ curl -s localhost:30001/_gate/status
 
 ## Files
 
-- `gate.py` — the proxy. Python 3, aiohttp only.
-- `local-ai` — supervisor script used on my box. It starts the
+- `gate.py` is the proxy. Python 3, aiohttp only.
+- `local-ai` is the supervisor script used on my box. It starts the
   engine and the gate for a chosen mode (ninfer or strata). The
-  defaults carry my paths under `/mnt/AI`; every knob is an
+  defaults carry my paths under `/mnt/AI`. Every knob is an
   environment variable, so treat it as a working example rather
   than a universal launcher.
 
