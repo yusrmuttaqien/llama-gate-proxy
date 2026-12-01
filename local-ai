@@ -1,0 +1,555 @@
+#!/bin/bash
+set -u
+
+# --- Configuration ---------------------------------------------------------
+
+# Shared by every mode. Mode-specific binaries, presets and flags live in
+# configure_mode() below.
+NINFER_HOME="/mnt/AI/runners/ninfer"
+NINFER_REQUEST_LOG="$NINFER_HOME/requests.jsonl"
+
+# Port model: the queue gate is the front door. It binds $LISTEN_HOST:$LISTEN_PORT
+# and forwards to the active mode's engine on $ENGINE_HOST:$ENGINE_PORT. A client
+# reaches the active service at LISTEN_PORT whatever the mode, and the engine
+# stays on the loopback so nothing skips the gate.
+LISTEN_PORT="${LISTEN_PORT:-30001}"
+LISTEN_HOST="${LISTEN_HOST:-0.0.0.0}"
+GATE_PORT="$LISTEN_PORT"
+GATE_HOST="$LISTEN_HOST"
+
+# Where the engine binds. Overridable per mode: NINFER_PORT/NINFER_HOST and
+# STRATA_PORT/STRATA_HOST, applied in configure_mode().
+ENGINE_PORT="${ENGINE_PORT:-30000}"
+ENGINE_HOST="${ENGINE_HOST:-127.0.0.1}"
+
+# The active mode's engine endpoint, resolved in configure_mode(); everything
+# that binds, checks or reports an engine port below uses these two.
+ACTIVE_PORT="$ENGINE_PORT"
+ACTIVE_HOST="$ENGINE_HOST"
+
+# ninfer-serve knobs (env-overridable).
+NINFER_BUILD="${NINFER_BUILD:-all-24_nov_2026}"      # build folder under $NINFER_HOME
+NINFER_MODELS_MAX="${NINFER_MODELS_MAX:-1}"          # router mode only
+NINFER_MAX_CONCURRENCY="${NINFER_MAX_CONCURRENCY:-1}"
+# export NINFER_MAT_DEBUG="${NINFER_MAT_DEBUG:-1}"
+
+# Strata build folder, the Python it runs on, and the preset to serve. Presets
+# live outside the build folder, so STRATA_CONFIG is a full path rather than one
+# built from STRATA_HOME. A preset is normally named on the command line or at
+# the prompt, and resolve_preset() turns that name into this full path.
+STRATA_HOME="${STRATA_HOME:-/mnt/AI/runners/strata/adamant-pr_30-18_nov_2026}"
+STRATA_PRESET_DIR="${STRATA_PRESET_DIR:-/mnt/AI/runners/strata/presets}"
+# A preset is picked by name, so the file can be added or retired without a
+# change here. STRATA_CONFIG_REQUESTED holds a path you set yourself, which
+# always wins, and must be read before the default below overwrites it.
+STRATA_PRESET="${STRATA_PRESET:-}"
+STRATA_CONFIG_REQUESTED="${STRATA_CONFIG:-}"
+STRATA_CONFIG="${STRATA_CONFIG:-$STRATA_PRESET_DIR/qwen3.8-fn-iq3-xxs.json}"
+# bin/basalt starts the Python server and, without --python, looks for
+# .venv/bin/python in its own tree. This build's venv is venv/, so name it.
+STRATA_PYTHON="${STRATA_PYTHON:-$STRATA_HOME/venv/bin/python}"
+
+# The queue gate: its venv, its script, and optional extra flags. The gate holds
+# a request while the engine reports its model suspended and VRAM is at or above
+# its threshold, and forwards everything else. GATE_OPTS is word-split, so
+# GATE_OPTS="--vram-threshold 70 --recheck 1" reaches gate.py as two flags.
+GATE_HOME="${GATE_HOME:-/mnt/AI/runners/gate}"
+GATE_PYTHON="${GATE_PYTHON:-$GATE_HOME/venv/bin/python}"
+GATE_SCRIPT="${GATE_SCRIPT:-$GATE_HOME/gate.py}"
+GATE_OPTS="${GATE_OPTS:-}"
+
+# How long (seconds) the startup summary waits for the port to come up
+# before reporting it as not running. Model loading can take a while.
+SUMMARY_WAIT=30
+
+# PID of the service that needs ordered shutdown (filled in at start)
+SERVICE_PID=""
+
+# PID of the queue gate in front of it (filled in at start)
+GATE_PID=""
+
+# Display name and log prefix for the active mode (set by configure_mode).
+SERVICE_NAME=""
+LOG_PREFIX=""
+
+# Selected mode (filled in by select_mode / argument parsing)
+MODE=""
+
+# Modes offered at launch: name, in display order.
+MODES=(ninfer-router strata)
+
+# --- Help / usage ----------------------------------------------------------
+
+usage() {
+    cat <<USAGE
+Usage: local-ai [MODE] [PRESET]
+
+Modes:
+$(w=0; for m in "${MODES[@]}"; do (( ${#m} > w )) && w=${#m}; done
+  for m in "${MODES[@]}"; do printf "  %-${w}s %s\n" "$m" "$(mode_description "$m")"; done)
+
+PRESET (strata mode only): a file under $STRATA_PRESET_DIR, named without its
+.json extension:
+$(strata_presets | sed 's/^/  /')
+
+With no PRESET on a terminal the script asks which one to load. Off a terminal
+it loads the default, so existing invocations keep working.
+
+Options:
+  -h, --help    Show this help message
+
+Behavior:
+  - Starts the queue gate and the selected mode's server, supervises both, and
+    stops both cleanly on Ctrl+C. Clients use $LISTEN_HOST:$LISTEN_PORT.
+    The engine binds $ENGINE_HOST:$ENGINE_PORT and only the gate reaches it,
+    so NINFER_PORT/STRATA_PORT (and _HOST) move the engine, not the client
+    endpoint.
+  - With no MODE and on a terminal, you are prompted to pick one.
+  - ninfer-serve only: --max-concurrency $NINFER_MAX_CONCURRENCY
+    --request-log-jsonl $NINFER_REQUEST_LOG (router mode also: --models-max $NINFER_MODELS_MAX)
+  - strata mode: basalt serve binds $ENGINE_HOST:${STRATA_PORT:-$ENGINE_PORT}.
+    Host and port always come from local-ai, never from the config file, so
+    the port model stays the same for every mode. Context, tuning and API key
+    come from the chosen preset itself. One model loads at a time, so starting
+    another preset means stopping this instance first.
+  - If either the gate or the engine ends, the other is stopped too.
+
+Environment overrides:
+  LISTEN_PORT             (client endpoint, the gate: 30001)
+  LISTEN_HOST             (gate bind address: 0.0.0.0)
+  ENGINE_PORT             (engine port: 30000)
+  ENGINE_HOST             (engine bind address: 127.0.0.1)
+  NINFER_PORT / NINFER_HOST    (engine port/host for ninfer-router mode)
+  STRATA_PORT / STRATA_HOST    (engine port/host for strata mode, default
+                               $ENGINE_PORT/$ENGINE_HOST)
+  NINFER_MODELS_MAX       (default 1, router mode only)
+  NINFER_MAX_CONCURRENCY  (default 1)
+  NINFER_MAT_DEBUG        (default 1)
+  STRATA_HOME             (default /mnt/AI/runners/strata/adamant-pr_30-18_nov_2026)
+  STRATA_PRESET_DIR       (default /mnt/AI/runners/strata/presets)
+  STRATA_PRESET           (preset name without .json; strata mode)
+  STRATA_CONFIG           (full preset path; wins over STRATA_PRESET and over
+                           the prompt; default $STRATA_CONFIG)
+  STRATA_PYTHON           (default $STRATA_HOME/venv/bin/python; the Python
+                           bin/basalt runs the server with)
+  GATE_HOME               (default /mnt/AI/runners/gate)
+  GATE_PYTHON             (default $GATE_HOME/venv/bin/python)
+  GATE_SCRIPT             (default $GATE_HOME/gate.py)
+  GATE_OPTS               (extra gate.py flags, word-split)
+USAGE
+}
+
+# Same shape for every mode: <install/build dir>, <what it serves>.
+mode_description() {
+    case "$1" in
+        ninfer-router) echo "$NINFER_BUILD, router + presets.ini" ;;
+        strata)   echo "$(basename "$STRATA_HOME"), $(basename "$STRATA_CONFIG" .json)" ;;
+        *)      echo "?" ;;
+    esac
+}
+
+# --- Helpers -----------------------------------------------------------------
+
+port_up() {
+    # lsof reads the kernel socket table, so it is fast and unaffected by a
+    # full accept queue (nc -z would hang on connect timeout).
+    lsof -nP -iTCP:"$1" -sTCP:LISTEN -t >/dev/null 2>&1
+}
+
+print_service_summary() {
+    # The gate counts as the endpoint clients use, so it is what the summary
+    # waits for. Poll for up to SUMMARY_WAIT seconds (model loading can take a
+    # while on the first request).
+    local i
+    for ((i = 0; i < SUMMARY_WAIT; i++)); do
+        if port_up "$GATE_PORT"; then
+            echo "[MAIN] $SERVICE_NAME engine: $ACTIVE_HOST:$ACTIVE_PORT (mode: $MODE)"
+            if [[ "$MODE" == strata ]]; then
+                echo "[MAIN] preset: $(basename "$STRATA_CONFIG" .json)"
+            fi
+            echo "[MAIN] queue gate: $GATE_HOST:$GATE_PORT, clients use this"
+            [[ -n "$GATE_OPTS" ]] && echo "[MAIN] gate flags: $GATE_OPTS"
+            return
+        fi
+        sleep 1
+    done
+    echo "[MAIN] queue gate: not running (port $GATE_PORT not listening)"
+}
+
+# --- Mode configuration ------------------------------------------------------
+
+# Sets BIN, MODEL_ARGS, SERVICE_NAME and LOG_PREFIX. Returns 1 on unknown mode.
+configure_mode() {
+    case "$1" in
+        ninfer-router)
+            BIN="$NINFER_HOME/$NINFER_BUILD/build-sm89/apps/ninfer-serve"
+            ACTIVE_PORT="${NINFER_PORT:-$ENGINE_PORT}"
+            ACTIVE_HOST="${NINFER_HOST:-$ENGINE_HOST}"
+            SERVICE_NAME="ninfer-serve"
+            LOG_PREFIX="ninfer"
+            # Router mode: preset file holds per-model sections; the binary
+            # lazy-loads them and keeps one active at a time.
+            MODEL_ARGS=(
+                --models-preset "$NINFER_HOME/presets/presets.ini"
+                --models-max "$NINFER_MODELS_MAX"
+            )
+            ;;
+        strata)
+            # bin/basalt is the launcher: it locates its own source tree, goes
+            # into it by itself (local-ai never changes directory), starts the
+            # Python server in serve/ with --python, and hands it the rest of
+            # these arguments.
+            BIN="$STRATA_HOME/bin/basalt"
+            ACTIVE_PORT="${STRATA_PORT:-$ENGINE_PORT}"
+            ACTIVE_HOST="${STRATA_HOST:-$ENGINE_HOST}"
+            # server.py supervises the engine itself: on SIGTERM it takes
+            # Ctrl+C's path and QUITs the engine before exiting, so stop_pid
+            # brings the whole service down in order.
+            # host/port are set here on purpose; the config file carries none.
+            # They are the engine's own address, behind the gate.
+            MODEL_ARGS=(
+                serve
+                --python "$STRATA_PYTHON"
+                --config "$STRATA_CONFIG"
+                --host "$ACTIVE_HOST" --port "$ACTIVE_PORT"
+            )
+            SERVICE_NAME="strata-server"
+            LOG_PREFIX="strata"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# --- Preset selection ------------------------------------------------------
+
+# Preset names available to strata, without the extension. The config schema
+# file sits in the same directory, so it is left out of the list.
+strata_presets() {
+    local f
+    for f in "$STRATA_PRESET_DIR"/*.json; do
+        if [[ ! -f "$f" ]]; then continue; fi
+        if [[ "$f" == *.schema.json ]]; then continue; fi
+        basename "$f" .json
+    done
+    return 0
+}
+
+# print_presets writes the list straight to the caller's stream. It reads with
+# a process substitution rather than a pipe, so the list cannot arrive after
+# the message that introduces it.
+print_presets() {
+    local n
+    while read -r n; do
+        [[ -z "$n" ]] && continue
+        printf '  %s\n' "$n" >&2
+    done < <(strata_presets)
+    return 0
+}
+
+# check_preset <path>: catch a bad preset before the model load that would
+# have taken minutes to reject it. A missing validator is a note, not a stop.
+check_preset() {
+    local path="$1" dir out
+    if [[ ! -f "$path" ]]; then
+        echo "[MAIN] Preset not found: $path" >&2
+        echo "[MAIN] Presets available:" >&2
+        print_presets
+        return 1
+    fi
+    dir="$(dirname "$path")"
+    if [[ -f "$dir/validate.py" && -f "$dir/adamant-config.schema.json" ]]; then
+        if ! out="$(python3 "$dir/validate.py" "$path" 2>&1)"; then
+            echo "[MAIN] Preset failed validation: $path" >&2
+            printf '%s\n' "$out" >&2
+            return 1
+        fi
+    else
+        echo "[MAIN] Preset validation skipped (no validate.py beside the preset)."
+    fi
+    return 0
+}
+
+# resolve_preset: turn a name into $STRATA_CONFIG. Only strata has presets.
+# A STRATA_CONFIG given in the environment wins and is used as it stands.
+# Off a terminal with nothing given, the default stays, so nothing that worked
+# before stops working.
+resolve_preset() {
+    local name path default_name
+    default_name="$(basename "$STRATA_CONFIG" .json)"
+
+    if [[ -n "$STRATA_CONFIG_REQUESTED" ]]; then
+        check_preset "$STRATA_CONFIG_REQUESTED" || return 1
+        STRATA_CONFIG="$STRATA_CONFIG_REQUESTED"
+        return 0
+    fi
+
+    if [[ -n "$STRATA_PRESET" ]]; then
+        path="$STRATA_PRESET_DIR/$STRATA_PRESET.json"
+        check_preset "$path" || return 1
+        STRATA_CONFIG="$path"
+        return 0
+    fi
+
+    if [[ ! -t 0 ]]; then
+        return 0
+    fi
+
+    echo "Select strata preset:"
+    local i=1 n
+    while read -r n; do
+        if [[ -z "$n" ]]; then continue; fi
+        if [[ "$n" == "$default_name" ]]; then
+            printf "  %d) %s (default)\n" "$i" "$n"
+        else
+            printf "  %d) %s\n" "$i" "$n"
+        fi
+        i=$((i + 1))
+    done < <(strata_presets)
+    while true; do
+        read -r -p "> " name || { echo "[MAIN] No preset chosen." >&2; return 1; }
+        if [[ -z "$name" ]]; then
+            echo "[MAIN] Preset: $default_name (default)"
+            return 0
+        fi
+        if [[ "$name" =~ ^[0-9]+$ ]]; then
+            name="$(strata_presets | sed -n "${name}p")"
+        fi
+        if [[ -z "$name" || ! -f "$STRATA_PRESET_DIR/$name.json" ]]; then
+            echo "Invalid choice."
+            continue
+        fi
+        path="$STRATA_PRESET_DIR/$name.json"
+        if check_preset "$path"; then
+            STRATA_CONFIG="$path"
+            echo "[MAIN] Preset: $name"
+            return 0
+        fi
+    done
+}
+
+# --- Mode selection ----------------------------------------------------------
+
+select_mode() {
+    if [[ -n "$1" ]]; then
+        MODE="$1"
+        return
+    fi
+    if [[ ! -t 0 ]]; then
+        echo "[MAIN] No mode given and stdin is not a terminal. Available modes:" >&2
+        local m
+        for m in "${MODES[@]}"; do
+            echo "  $m — $(mode_description "$m")" >&2
+        done
+        exit 1
+    fi
+    echo "Select service mode:"
+    local i=1 m name_w=0
+    for m in "${MODES[@]}"; do (( ${#m} > name_w )) && name_w=${#m}; done
+    for m in "${MODES[@]}"; do
+        printf "  %d) %-${name_w}s %s\n" "$i" "$m" "$(mode_description "$m")"
+        i=$((i + 1))
+    done
+    local choice
+    while true; do
+        read -r -p "> " choice || exit 1
+        if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#MODES[@]} )); then
+            MODE="${MODES[choice - 1]}"
+            return
+        fi
+        if configure_mode "$choice" 2>/dev/null; then
+            MODE="$choice"
+            return
+        fi
+        echo "Invalid choice."
+    done
+}
+
+# --- Argument parsing --------------------------------------------------------
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -*)
+            echo "[MAIN] Unknown option: $1" >&2
+            echo
+            usage
+            exit 1
+            ;;
+        *)
+            if [[ -z "$MODE" ]]; then
+                select_mode "$1"
+            elif [[ "$MODE" == strata && -z "$STRATA_PRESET" ]]; then
+                STRATA_PRESET="$1"
+            else
+                echo "[MAIN] Ignoring extra argument: $1" >&2
+            fi
+            ;;
+    esac
+    shift
+done
+
+if [[ -z "$MODE" ]]; then
+    select_mode ""
+fi
+
+# A preset is chosen only after the mode is known, because only strata has one.
+if [[ "$MODE" == strata ]] && ! resolve_preset; then
+    exit 1
+fi
+
+if ! configure_mode "$MODE"; then
+    echo "[MAIN] Unknown mode: $MODE" >&2
+    echo
+    usage
+    exit 1
+fi
+
+# --- Service commands --------------------------------------------------------
+
+# require_port_free <port> <what>: refuse to start over another listener.
+require_port_free() {
+    local port="$1" what="$2" holder
+    if port_up "$port"; then
+        holder="$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -t 2>/dev/null | head -n1)"
+        echo "[MAIN] Port $port ($what) is already in use (PID ${holder:-?})."
+        echo "[MAIN] Another local-ai instance may be running; stop it first or free the port."
+        exit 1
+    fi
+}
+
+start_service() {
+    require_port_free "$GATE_PORT" "queue gate"
+    require_port_free "$ACTIVE_PORT" "$SERVICE_NAME engine"
+
+    if [[ ! -x "$GATE_PYTHON" || ! -f "$GATE_SCRIPT" ]]; then
+        echo "[MAIN] Queue gate not found: $GATE_PYTHON $GATE_SCRIPT" >&2
+        echo "[MAIN] Check GATE_HOME, GATE_PYTHON and GATE_SCRIPT." >&2
+        exit 1
+    fi
+
+    # The gate goes first: it owns the client-facing port and needs no GPU, so
+    # $GATE_PORT answers as soon as the engine does. A request that arrives
+    # before the engine listens is forwarded anyway and fails on its own.
+    local gate_args=(
+        --listen "$GATE_HOST:$GATE_PORT"
+        --upstream "http://$ACTIVE_HOST:$ACTIVE_PORT"
+    )
+    if [[ -n "$GATE_OPTS" ]]; then
+        local extra
+        read -r -a extra <<< "$GATE_OPTS"
+        gate_args+=("${extra[@]}")
+    fi
+    # setsid gives the gate its own session too, so Ctrl+C reaches neither child
+    # directly and only cleanup() stops them, in order.
+    setsid "$GATE_PYTHON" "$GATE_SCRIPT" "${gate_args[@]}" \
+        > >(sed -u "s/^/[gate]   /") 2>&1 &
+    GATE_PID=$!
+
+    # The service runs under setsid (its own session), so a terminal Ctrl+C
+    # (SIGINT to the foreground process group) does NOT reach it directly.
+    # Only cleanup() stops it, in a controlled order.
+    # $! is the real PID because setsid execs the command without forking.
+    if [[ "$MODE" == ninfer-router ]]; then
+        setsid "$BIN" "${MODEL_ARGS[@]}" \
+            --max-concurrency "$NINFER_MAX_CONCURRENCY" \
+            --request-log-jsonl "$NINFER_REQUEST_LOG" \
+            --host "$ACTIVE_HOST" --port "$ACTIVE_PORT" \
+            > >(sed -u "s/^/[$LOG_PREFIX] /") 2>&1 &
+    else
+        # strata: everything else (context, tuning, API key) lives in the
+        # preset; ninfer's concurrency/request-log flags are not valid here.
+        setsid "$BIN" "${MODEL_ARGS[@]}" \
+            > >(sed -u "s/^/[$LOG_PREFIX] /") 2>&1 &
+    fi
+    SERVICE_PID=$!
+}
+
+# --- Shutdown ----------------------------------------------------------------
+
+# stop_pid <pid> <name>: SIGTERM, block until it exits (SIGKILL after 60s)
+stop_pid() {
+    local pid="$1" name="$2" i
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 0
+    echo "[MAIN] Stopping $name..."
+    kill -TERM "$pid" 2>/dev/null
+    for ((i = 0; i < 60; i++)); do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "[MAIN] $name did not exit in time, sending SIGKILL." >&2
+        kill -KILL "$pid" 2>/dev/null
+    fi
+    wait "$pid" 2>/dev/null
+}
+
+# stop_all: the order matters. The gate stops first, so no new request reaches
+# an engine that is about to lose its model.
+stop_all() {
+    stop_pid "$GATE_PID" "queue gate"
+    stop_pid "$SERVICE_PID" "$SERVICE_NAME"
+    kill $(jobs -p) 2>/dev/null             # any remaining background jobs
+    wait 2>/dev/null
+}
+
+# Gracefully stop both services on Ctrl+C / SIGTERM / SIGHUP (terminal close).
+cleanup() {
+    trap - SIGINT SIGTERM SIGHUP
+    echo -e "\n[MAIN] Shutdown signal detected. Gracefully shutting down services..."
+    stop_all
+    echo "[MAIN] All processes successfully closed. VRAM cleared."
+    exit 0
+}
+
+# --- Execution ---------------------------------------------------------------
+
+trap cleanup SIGINT SIGTERM SIGHUP
+
+if [[ "$MODE" == strata && $EUID -eq 0 ]]; then
+    echo "[MAIN] Refusing to run the strata mode as root: the model files," >&2
+    echo "[MAIN] packs and logs belong to $(stat -c '%U' "$STRATA_HOME" 2>/dev/null || echo 'the normal user')."
+    exit 1
+fi
+
+# The service: background, supervised by cleanup()
+start_service
+
+# Print the active-services summary after a short delay. The gate is listed
+# only if its port is actually accepting connections.
+(
+    sleep 2
+    print_service_summary
+) &
+SUMMARY_PID=$!
+
+# Let the summary finish.
+wait "$SUMMARY_PID" 2>/dev/null
+
+# Either child ending ends the session: the engine is the service, and the gate
+# is the only way a client reaches it. Reaching this point means one of them
+# ended on its own, so stop the survivor and leave with that status.
+SERVICE_STATUS=0
+while true; do
+    if ! kill -0 "$GATE_PID" 2>/dev/null; then
+        wait "$GATE_PID" 2>/dev/null
+        SERVICE_STATUS=$?
+        echo "[MAIN] Queue gate exited (status $SERVICE_STATUS); stopping $SERVICE_NAME."
+        break
+    fi
+    if ! kill -0 "$SERVICE_PID" 2>/dev/null; then
+        wait "$SERVICE_PID" 2>/dev/null
+        SERVICE_STATUS=$?
+        echo "[MAIN] $SERVICE_NAME exited (status $SERVICE_STATUS); stopping the queue gate."
+        break
+    fi
+    sleep 1
+done
+
+stop_all
+echo "[MAIN] All processes successfully closed. VRAM cleared."
+exit "$SERVICE_STATUS"
