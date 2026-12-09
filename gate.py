@@ -554,6 +554,13 @@ async def forward(gate: Gate, request: web.Request) -> web.StreamResponse:
     peer = request.remote or ""
     existing = request.headers.get("X-Forwarded-For")
     headers["X-Forwarded-For"] = f"{existing}, {peer}" if existing else peer
+    # Keep the client's Host. The engine's same-origin check for its control
+    # routes (load, unload, monitor clear, pricing, vram, trim) compares the
+    # Origin header against the Host header it sees, so a proxy-rewritten Host
+    # makes every page origin look foreign and the buttons answer 403.
+    host = request.headers.get("Host")
+    if host:
+        headers["Host"] = host
 
     body = await request.read() if request.can_read_body else None
     assert gate._session is not None
