@@ -59,11 +59,6 @@ curl -s localhost:30001/_gate/status
 ## Files
 
 - `gate.py` is the proxy. Python 3, aiohttp only.
-- `local-ai` is the supervisor script used on my box. It starts the
-  engine and the gate for a chosen mode (ninfer or strata). The
-  defaults carry my paths under `/mnt/AI`. Every knob is an
-  environment variable, so treat it as a working example rather
-  than a universal launcher.
 
 ## Status
 
