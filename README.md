@@ -59,9 +59,3 @@ curl -s localhost:30001/_gate/status
 ## Files
 
 - `gate.py` is the proxy. Python 3, aiohttp only.
-
-## Status
-
-Running in daily use on an RTX 4060 Ti (16 GB) with quantized
-models up to 256K context. See the module docstring in `gate.py`
-for the full admission design and the log format.
